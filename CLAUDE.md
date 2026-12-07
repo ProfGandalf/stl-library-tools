@@ -73,10 +73,32 @@ Two versions:
 - **Size (MB) column** (between Models and Sheet): `scan_tree()` sums the size of all files
   in a set folder (`"size"`), `fmt_mb()` formats it ("5 300", "<1"); group rows show the sum.
   The user's crashing set was 5.3 GB of STL (~100 M triangles) - memory, not a bug.
+- **Triangles column** (between Size and Sheet): `count_triangles()` per model file in
+  `scan_tree()` -> `"tris"` / `"tris_exact"`; binary STL = 84-byte header (exact when the
+  size is `84 + 50 n`, even if it starts with "solid"), ASCII STL / OBJ counted
+  (`endfacet` / `f ` lines; > 16 MB: scaled from the first 1 MB), PLY from the header,
+  FBX / GLB / GLTF ~30 B per triangle; cached by (path, size, mtime). `fmt_tris()`: "106 M",
+  "~1.2 M" when estimated. Sortable header.
+- **Memory warning:** `MEM_PER_TRI` (bytes RAM, VRAM per triangle: Workbench 104 / 53,
+  Cycles 95 / 126 - from the earlier test, a guide only); `total_ram()`, `total_vram()`
+  (nvidia-smi, in a background thread). Over `MEM_WARN` 80% -> "⚠" in the Triangles column
+  and an askyesno in `start()`.
+- **Time estimate:** `_plan()` (shared with `start()`) says what Start would do;
+  `_estimate()` predicts seconds per set with `TimeModel` (render = import(M tris) +
+  render(key, M tris), key = `render_key()` engine/res/sides[/samples] or "preview"; ZIP =
+  f(MB); `fit()` = line through the timings when they spread, else the defaults scaled to
+  them) and `simulate()` plays the render -> ZIP pipeline. Shown on the Progress line before
+  Start (`_show_estimate()`, debounced, on ticks / options). Timings: the worker emits
+  `("timing", "s"|"r"|"z", ...)` and `("est", "rs"|"rd"|"zs"|"zd", ...)`; `_record()` saves
+  them to `timings.json` (last `HISTORY_MAX` 400) - "auto" runs are stored under the picked
+  resolution and the requested "auto" key (`AUTO_RES_RE`). During the run `_remaining()` =
+  the not-done sets times a correction factor (actual / predicted so far, with a prior),
+  `time_left()` for the current ones. Progress-bar weights = predicted seconds. Log prints
+  "Estimated at the start: X, took: Y".
 - **Order** (`DEFAULTS["order"]`: "name" / "smallest" / "largest", combobox on the "save as"
   row): `start()` sorts the ticked rel paths by `rows[n]["size"]` (stable, so ties stay in
   list order); render and ZIP follow the same order. Saved with the other settings.
-- **Clickable headers** (Folder / Models / Size): `sort_by()` toggles (column, descending),
+- **Clickable headers** (Folder / Models / Size / Triangles): `sort_by()` toggles (column, descending),
   `_apply_sort()` reorders the children of every parent with `tree.move` (groups by the
   totals of their sets, name as tie-break) and shows ▲/▼; kept across Refresh. View only:
   `start()` still uses `self.rows` + the "order" dropdown; Export list uses `_visible_order()`.

@@ -22,6 +22,7 @@ import os
 import queue
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -374,7 +375,8 @@ def has_files(folder):
 def scan_tree(root):
     """Returns the folder tree under root as a list of nodes:
       {"kind": "group", "rel", "name", "children": [...]}   folder starting with _
-      {"kind": "set", "rel", "name", "models", "mf3", "png", "zip"}   any other folder
+      {"kind": "set", "rel", "name", "models", "mf3", "png", "zip", "size",
+       "tris", "tris_exact"}   any other folder
     Folders starting with __ are hidden completely. "rel" is the path relative
     to root with "/" (e.g. "_Vehicles/Rhino"). Inside a set everything counts
     as part of that set, same as in render_grid.py (RECURSIVE)."""
@@ -394,27 +396,292 @@ def scan_tree(root):
                 nodes.append({"kind": "group", "rel": rel, "name": name,
                               "children": walk(rel)})
                 continue
-            models = mf3 = size = 0
+            models = mf3 = size = tris = 0
+            exact = True
             for _root, _dirs, files in os.walk(d):
                 for f in files:
+                    full = os.path.join(_root, f)
                     try:
-                        size += os.path.getsize(os.path.join(_root, f))
+                        st = os.stat(full)
                     except OSError:
-                        pass
+                        continue
+                    size += st.st_size
                     fl = f.lower()
                     if fl.endswith(MODEL_EXTS):
                         models += 1
+                        n, ok = count_triangles(full, st.st_size, st.st_mtime_ns)
+                        tris += n
+                        exact = exact and ok
                     elif fl.endswith(".3mf"):
                         mf3 += 1
             png = any(os.path.isfile(os.path.join(base, name + suf + ext))
                       for suf in ("_A", "") for ext in SHEET_EXTS)
             nodes.append({"kind": "set", "rel": rel, "name": name,
                           "models": models, "mf3": mf3, "png": png, "size": size,
+                          "tris": tris, "tris_exact": exact,
                           "prev": any(os.path.isfile(os.path.join(base, name + "_preview_A" + ext))
                                       for ext in SHEET_EXTS),
                           "zip": os.path.isfile(os.path.join(base, name + ".zip"))})
         return nodes
     return walk("")
+
+
+# ===================== triangles, memory, time estimate =================
+# The list shows how many triangles every set has. Binary STL keeps the exact
+# count in its header (80 bytes, then a 4-byte count, then 50 bytes per
+# triangle), so only 84 bytes are read; other formats are counted or estimated.
+
+TRI_CACHE = {}              # (path, size, mtime) -> (triangles, exact)
+SMALL_TEXT = 16 << 20       # text models up to this size are counted line by line
+SAMPLE = 1 << 20            # bigger ones: counted in the first 1 MB, scaled up
+EST_BYTES_PER_TRI = 30      # FBX / GLB / GLTF: only estimated from the file size
+
+
+def _count_text(path, size, token):
+    """ASCII STL / OBJ: counts occurrences of token (b"endfacet", b"\\nf ").
+    Exact for small files, otherwise scaled from a sample at the start."""
+    with open(path, "rb") as f:
+        data = f.read(SMALL_TEXT if size <= SMALL_TEXT else SAMPLE)
+    n = data.count(token) + (token.startswith(b"\n") and data.startswith(token[1:]))
+    if len(data) >= size:
+        return n, True
+    return int(n * size / max(1, len(data))), False
+
+
+def count_triangles(path, size, mtime=0):
+    """(triangles, exact) of one model file; never raises."""
+    key = (path, size, mtime)
+    if key in TRI_CACHE:
+        return TRI_CACHE[key]
+    ext = os.path.splitext(path)[1].lower()
+    res = (size // EST_BYTES_PER_TRI, False)
+    try:
+        if ext == ".stl":
+            with open(path, "rb") as f:
+                head = f.read(84)
+            n = struct.unpack("<I", head[80:84])[0] if len(head) == 84 else -1
+            if n >= 0 and 84 + 50 * n == size:
+                res = (n, True)                     # binary STL (also when it says "solid")
+            elif head[:5].lower() == b"solid":
+                res = _count_text(path, size, b"endfacet")
+            else:
+                res = (max(0, size - 84) // 50, False)  # binary with extra bytes
+        elif ext == ".obj":
+            res = _count_text(path, size, b"\nf ")
+        elif ext == ".ply":
+            with open(path, "rb") as f:
+                head = f.read(4096).decode("latin-1", "replace")
+            for line in head.splitlines():
+                p = line.split()
+                if len(p) == 3 and p[0] == "element" and p[1] == "face" and p[2].isdigit():
+                    res = (int(p[2]), True)
+                    break
+                if line.strip() == "end_header":
+                    break
+    except (OSError, struct.error):
+        pass
+    TRI_CACHE[key] = res
+    return res
+
+
+def fmt_tris(n, exact=True):
+    """'106 M', '1.2 M', '850 k', '420'; '~' in front when estimated."""
+    if n >= 10e6:
+        s = "%.0f M" % (n / 1e6)
+    elif n >= 1e6:
+        s = "%.1f M" % (n / 1e6)
+    elif n >= 1e3:
+        s = "%.0f k" % (n / 1e3)
+    else:
+        s = str(n)
+    return s if exact else "~" + s
+
+
+# Memory Blender needs per triangle, measured on test sets (bytes: RAM, VRAM).
+# Only a guide - it varies with the Blender version and the GPU driver.
+MEM_PER_TRI = {"workbench": (104, 53), "cycles": (95, 126)}
+MEM_WARN = 0.8              # warn when a set needs more than 80% of RAM or VRAM
+
+
+def total_ram():
+    """Physical memory in bytes, or None."""
+    try:
+        if IS_WIN:
+            import ctypes
+
+            class MemStatus(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + \
+                    [(n, ctypes.c_ulonglong) for n in (
+                        "ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile",
+                        "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual")]
+            m = MemStatus()
+            m.dwLength = ctypes.sizeof(MemStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                return int(m.ullTotalPhys)
+            return None
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except Exception:
+        return None
+
+
+def total_vram():
+    """Memory of the biggest NVIDIA card in bytes (via nvidia-smi), or None."""
+    exe = shutil.which("nvidia-smi")
+    if not exe and IS_WIN:
+        p = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvidia-smi.exe")
+        exe = p if os.path.isfile(p) else None
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10,
+                             creationflags=0x08000000 if IS_WIN else 0).stdout
+        vals = [int(v) for v in out.split() if v.strip().isdigit()]
+        return max(vals) * 1024 * 1024 if vals else None
+    except Exception:
+        return None
+
+
+def fmt_gb(nbytes):
+    if nbytes < 1e9:
+        return "%.0f MB" % (nbytes / 1e6)
+    return "%.0f GB" % (nbytes / 1e9) if nbytes >= 10e9 else "%.1f GB" % (nbytes / 1e9)
+
+
+# Time estimate: every set costs a fixed part + a part that grows with its size
+# (triangles for Blender, MB for ZIP). The app times every set it processes,
+# keeps the last HISTORY_MAX timings and fits the numbers to this PC; until it
+# has timings of its own it uses the defaults below.
+HISTORY_MAX = 400
+
+
+def history_path():
+    return os.path.join(os.path.dirname(config_path()), "timings.json")
+
+
+def load_history():
+    try:
+        with open(history_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_history(records):
+    try:
+        os.makedirs(os.path.dirname(history_path()), exist_ok=True)
+        with open(history_path(), "w", encoding="utf-8") as f:
+            json.dump(records[-HISTORY_MAX:], f)
+    except Exception:
+        pass
+
+
+def render_key(mode, engine, res, sides, samples):
+    """What a render's time depends on besides the set itself."""
+    if mode == "preview":
+        return "preview"
+    key = "%s/%s/%d" % (engine, res, sides)
+    return key + "/" + str(samples) if engine == "cycles" else key
+
+
+def default_import(m):
+    """Seconds to import m million triangles (defaults until the app has timings)."""
+    return 2.0 + 1.0 * m
+
+
+def default_render(key, m):
+    """Seconds from the first render to the saved sheets (defaults)."""
+    if key == "preview":
+        return 3.0 + 0.1 * m
+    p = key.split("/")
+    res = int(p[1]) if p[1].isdigit() else 4000     # "auto": counted as 4000
+    scale = (res / 4000.0) ** 2
+    if p[0] == "cycles":
+        per_side = 25.0 * scale * int(p[3]) / 128.0 + 0.3 * m
+    else:
+        per_side = 3.0 * scale + 0.1 * m
+    return 1.0 + int(p[2]) * per_side
+
+
+def default_zip(mb):
+    return 0.2 + mb / 40.0
+
+
+def fit(points, default):
+    """points: [(size, seconds)]. Returns a function size -> seconds. With
+    enough spread in size: a straight line through the points; otherwise the
+    default, scaled so it matches the points on average."""
+    if not points:
+        return default
+    xs = [p[0] for p in points]
+    ts = [p[1] for p in points]
+    n = len(points)
+    if n >= 3 and max(xs) > 0 and max(xs) - min(xs) > 0.3 * max(xs):
+        mx, mt = sum(xs) / n, sum(ts) / n
+        sxx = sum((x - mx) ** 2 for x in xs)
+        b = sum((x - mx) * (t - mt) for x, t in zip(xs, ts)) / sxx if sxx else -1
+        a = mt - b * mx
+        if b >= 0 and a >= 0:
+            return lambda x: a + b * x
+    ratio = sum(ts) / max(1e-6, sum(default(x) for x in xs))
+    ratio = min(10.0, max(0.1, ratio))
+    return lambda x: default(x) * ratio
+
+
+class TimeModel:
+    """Predicts seconds per set from the saved timings (or the defaults)."""
+    def __init__(self, records):
+        recent = records[-HISTORY_MAX:]
+        renders = [r for r in recent if r.get("type") == "render"]
+        zips = [r for r in recent if r.get("type") == "zip"]
+        starts = sorted(r["secs"] for r in recent if r.get("type") == "start")
+        self.imp = fit([(r["mtris"], r["import"]) for r in renders][-60:], default_import)
+        self.zip_fn = fit([(r["mb"], r["secs"]) for r in zips][-60:], default_zip)
+        self.zip_learned = bool(zips)
+        self.startup = starts[len(starts) // 2] if starts else 6.0
+        self.by_key = {}
+        for r in renders:
+            for k in {r.get("key"), r.get("key_req")}:
+                if k:
+                    self.by_key.setdefault(k, []).append((r["mtris"], r["render"]))
+        self.fns = {}
+
+    def learned(self, key):
+        return key in self.by_key
+
+    def render(self, key, mtris):
+        if key not in self.fns:
+            self.fns[key] = fit(self.by_key.get(key, [])[-60:], lambda m: default_render(key, m))
+        return self.imp(mtris) + self.fns[key](mtris)
+
+    def zip(self, mb):
+        return self.zip_fn(mb)
+
+
+def simulate(render_items, zip_items, startup=0.0):
+    """Seconds until everything is done. render_items: [(set, seconds)] in the
+    order Blender takes them; zip_items: [(set, seconds)] in the order the ZIP
+    thread gets them. A set is zipped only after it was rendered, while
+    Blender already renders the next one - the two run side by side."""
+    t = startup if render_items else 0.0
+    ready = {}
+    for name, s in render_items:
+        t += s
+        ready[name] = t
+    t_zip = 0.0
+    for name, s in zip_items:
+        t_zip = max(t_zip, ready.get(name, 0.0)) + s
+    return max(t, t_zip)
+
+
+def time_left(predicted, elapsed, frac):
+    """Remaining seconds of a set that is being worked on."""
+    if elapsed < predicted:
+        return predicted - elapsed
+    if frac > 0.05:                     # taking longer than predicted
+        return elapsed * (1 - frac) / frac
+    return elapsed
 
 
 # ====================== fancy progress bar (Canvas) =====================
@@ -553,6 +820,7 @@ class Choice:
         self.var.set(self.label(v if v in self.values else DEFAULTS[self.key]))
 
 SAMPLE_RE = re.compile(r"Sample (\d+)/(\d+)")
+AUTO_RES_RE = re.compile(r"Auto resolution: (\d+) px")
 # Cycles renders large images in tiles: "Rendered 1/4 Tiles, Sample 64/128"
 TILES_RE = re.compile(r"(\d+)/(\d+) Tiles")
 
@@ -598,6 +866,14 @@ class App(tk.Tk):
         self.rows = {}          # set rel path -> dict from the scan (tree order)
         self.groups = {}        # group rel path -> [rel paths of all sets inside]
         self.checked = set()
+        # time estimate: timings of earlier runs on this PC, and the memory
+        # Blender can use (VRAM is read in the background - nvidia-smi is slow)
+        self.history = load_history()
+        self.est = None                 # estimate state of the running job
+        self._est_after = None
+        self.ram = total_ram()
+        self.vram = None
+        threading.Thread(target=lambda: self.emit("vram", total_vram()), daemon=True).start()
 
         self.var_folder = tk.StringVar(value=self.cfg.get("folder", ""))
         self.var_blender = tk.StringVar(value=self.cfg.get("blender") or find_blender() or "")
@@ -746,26 +1022,28 @@ class App(tk.Tk):
 
         tf = ttk.Frame(p)
         tf.pack(fill="both", expand=True)
-        cols = ("models", "size", "png", "prev", "zip", "st_render", "st_zip")
+        cols = ("models", "size", "tris", "png", "prev", "zip", "st_render", "st_zip")
         self.tree = ttk.Treeview(tf, columns=cols, show="tree headings", selectmode="none", height=6)
         # tree column: expand arrow + tick + folder name
         self.tree.heading("#0", text="Folder", anchor="w", command=lambda: self.sort_by("#0"))
-        self.tree.column("#0", width=300, anchor="w", stretch=True)
+        self.tree.column("#0", width=240, anchor="w", stretch=True)
         for c, txt, w, anchor, stretch in (
-                ("models", "Models", 80, "center", False),
+                ("models", "Models", 66, "center", False),
                 ("size", "Size (MB)", 96, "e", False),
+                ("tris", "Triangles", 92, "e", False),
                 ("png", "Sheet", 50, "center", False),
                 ("prev", "Preview", 64, "center", False),
                 ("zip", "ZIP", 50, "center", False),
-                ("st_render", "Render", 170, "w", True),
-                ("st_zip", "Zip", 150, "w", True)):
+                ("st_render", "Render", 150, "w", True),
+                ("st_zip", "Zip", 130, "w", True)):
             self.tree.heading(c, text=txt)
             self.tree.column(c, width=w, anchor=anchor, stretch=stretch)
         # clicking these headers sorts the list (view only - the processing order
         # comes from the "order" dropdown)
-        self.sort_titles = {"#0": "Folder", "models": "Models", "size": "Size (MB)"}
+        self.sort_titles = {"#0": "Folder", "models": "Models", "size": "Size (MB)",
+                            "tris": "Triangles"}
         self.sort_state = None          # (column, descending) or None = as scanned
-        for c in ("models", "size"):
+        for c in ("models", "size", "tris"):
             self.tree.heading(c, command=lambda c=c: self.sort_by(c))
         self.tree.tag_configure("off", foreground=C_DIM)
         self.tree.tag_configure("ok", foreground=C_OK)
@@ -957,6 +1235,9 @@ class App(tk.Tk):
                     self.groups[rel] = inner
                     self.tree.item(rel, values=("%d set%s" % (len(inner), "" if len(inner) == 1 else "s"),
                                                      fmt_mb(sum(self.rows[r]["size"] for r in inner)),
+                                                     fmt_tris(sum(self.rows[r]["tris"] for r in inner),
+                                                              all(self.rows[r]["tris_exact"]
+                                                                  for r in inner)),
                                                      "", "", "", "", ""))
                     sets += inner
                     continue
@@ -974,7 +1255,9 @@ class App(tk.Tk):
                     self.checked.add(rel)
                 models = str(it["models"]) + (" +%d 3MF" % it["mf3"] if it["mf3"] else "")
                 self.tree.insert(parent_iid, "end", iid=rel, values=(
-                    models, fmt_mb(it["size"]), "✔" if it["png"] else "—", "✔" if it["prev"] else "—",
+                    models, fmt_mb(it["size"]),
+                    fmt_tris(it["tris"], it["tris_exact"]) if it["models"] else "",
+                    "✔" if it["png"] else "—", "✔" if it["prev"] else "—",
                     "✔" if it["zip"] else "—", status, ""))
                 sets.append(rel)
             return sets
@@ -999,11 +1282,9 @@ class App(tk.Tk):
         inner = self.groups.get(iid)
         if col == "#0":
             return iid.split("/")[-1].lower()
-        if col == "models":
-            return sum(self.rows[r]["models"] for r in inner) if inner is not None \
-                else self.rows[iid]["models"]
-        return sum(self.rows[r]["size"] for r in inner) if inner is not None \
-            else self.rows[iid]["size"]
+        key = {"models": "models", "size": "size", "tris": "tris"}[col]
+        return sum(self.rows[r][key] for r in inner) if inner is not None \
+            else self.rows[iid][key]
 
     def _apply_sort(self):
         col, desc = self.sort_state
@@ -1045,6 +1326,7 @@ class App(tk.Tk):
 
     def _update_count(self):
         self.lbl_count.configure(text="ticked: %d / %d" % (len(self.checked), len(self.rows)))
+        self._schedule_estimate()
 
     def on_click(self, event):
         if self.tree.identify_region(event.x, event.y) == "heading":
@@ -1258,19 +1540,15 @@ class App(tk.Tk):
         else:
             text = "changed - not saved"
         self.lbl_settings.configure(text=text)
+        self._schedule_estimate()
 
-    # -------------------------------------------------------- start/stop
-    def start(self):
-        if self.worker:
-            return
+    # ------------------------------------------------ plan and estimate
+    def _plan(self):
+        """What Start would do with the current ticks and options: the ticked
+        sets in processing order, which of them Blender renders, which keep
+        their existing images and which are empty."""
         folder = self.var_folder.get().strip()
-        if not os.path.isdir(folder):
-            messagebox.showerror("Folder", "Select an existing models folder.")
-            return
-        do_render, do_zip = self.var_render.get(), self.var_zip.get()
-        if not (do_render or do_zip):
-            messagebox.showinfo("Nothing to do", "Tick render, ZIP or both.")
-            return
+        do_render = self.var_render.get()
         names = [n for n in self.rows if n in self.checked]  # same order as the list
         # processing order (render and ZIP follow it); the sort is stable, so sets
         # of equal size stay alphabetical
@@ -1278,9 +1556,6 @@ class App(tk.Tk):
             names.sort(key=lambda n: self.rows[n]["size"])
         elif self.opt_order.get() == "largest":
             names.sort(key=lambda n: -self.rows[n]["size"])
-        if not names:
-            messagebox.showinfo("Nothing to do", "Tick at least one folder.")
-            return
         # empty folders (no files at all) are neither rendered nor zipped; checked
         # again now, the list may be older than the folders
         empty = {n for n in names
@@ -1294,6 +1569,188 @@ class App(tk.Tk):
             png_kept = [n for n in render_names
                         if self._has_png(folder, n, both, self.var_mode.get())]
             render_names = [n for n in render_names if n not in png_kept]
+        return {"folder": folder, "names": names, "empty": empty,
+                "render": render_names if do_render else [], "png_kept": png_kept,
+                "zip": names if self.var_zip.get() else []}
+
+    def _render_key(self, res=None):
+        return render_key(self.var_mode.get(), self.opt_engine.get(),
+                          res or self.opt_res.get(), 2 if self.var_both.get() else 1,
+                          self.opt_samples.get())
+
+    def _estimate(self, plan):
+        """Predicted seconds per set and in total, for a plan from _plan()."""
+        model = TimeModel(self.history)
+        key = self._render_key()
+        pred_r = {n: model.render(key, self.rows[n]["tris"] / 1e6) for n in plan["render"]}
+        pred_z = {}
+        for n in plan["zip"]:
+            if n in plan["empty"]:
+                continue
+            if not self.var_overwrite_zip.get() and self.rows[n]["zip"]:
+                continue                    # kept as it is - takes no time
+            pred_z[n] = model.zip(self.rows[n]["size"] / 1e6)
+        # the ZIP thread first gets the sets Blender does not render, then the
+        # rendered ones as Blender finishes them
+        zip_order = [n for n in plan["zip"] if n not in pred_r] + \
+                    [n for n in plan["render"] if n in plan["zip"]]
+        total = simulate([(n, pred_r[n]) for n in plan["render"]],
+                         [(n, pred_z.get(n, 0.0)) for n in zip_order], model.startup)
+        learned = (not pred_r or model.learned(key)) and (not pred_z or model.zip_learned)
+        return {"key": key, "pred_r": pred_r, "pred_z": pred_z, "zip_order": zip_order,
+                "startup": model.startup, "total": total, "learned": learned}
+
+    def _memory_need(self, rel):
+        engine = "workbench" if self.var_mode.get() == "preview" else self.opt_engine.get()
+        ram, vram = MEM_PER_TRI.get(engine, MEM_PER_TRI["workbench"])
+        tris = self.rows[rel]["tris"]
+        return tris * ram, tris * vram
+
+    def _too_big(self, rel):
+        ram, vram = self._memory_need(rel)
+        return bool(self.ram and ram > MEM_WARN * self.ram or
+                    self.vram and vram > MEM_WARN * self.vram)
+
+    def _memory_warnings(self, names):
+        """[(set, RAM bytes, VRAM bytes)] for the sets that may not fit."""
+        return [(n,) + self._memory_need(n) for n in names if self._too_big(n)]
+
+    def _schedule_estimate(self):
+        if getattr(self, "_est_after", None):
+            self.after_cancel(self._est_after)
+        self._est_after = self.after(150, self._show_estimate)
+
+    def _show_estimate(self):
+        """Before Start: what the ticked sets will take, shown under Progress;
+        sets that may not fit in memory get a warning sign in the list."""
+        self._est_after = None
+        if not hasattr(self, "lbl_stage") or self.worker:
+            return
+        render_on = self.var_render.get()
+        for rel, it in self.rows.items():
+            if self.tree.exists(rel) and it["models"]:
+                mark = "⚠ " if render_on and self._too_big(rel) else ""
+                self.tree.set(rel, "tris", mark + fmt_tris(it["tris"], it["tris_exact"]))
+        if not self.checked or not (render_on or self.var_zip.get()):
+            self.lbl_stage.configure(text="Ready.")
+            return
+        plan = self._plan()
+        est = self._estimate(plan)
+        names = plan["names"]
+        size = sum(self.rows[n]["size"] for n in names)
+        tris = sum(self.rows[n]["tris"] for n in names)
+        txt = "Ready   ·   %d set%s   ·   %s   ·   %s triangles   ·   estimated about %s" % (
+            len(names), "" if len(names) == 1 else "s", fmt_gb(size), fmt_tris(tris),
+            fmt_time(est["total"]))
+        if not est["learned"]:
+            txt += "  (rough - learns from your runs)"
+        self.lbl_stage.configure(text=txt)
+
+    def _record(self, kind, name, data):
+        """A timing from the worker: kept for the next estimates and used to
+        correct the estimate of this run."""
+        e = self.est
+        if kind == "s":
+            rec = {"type": "start", "secs": round(data, 2)}
+            if e:
+                e["started"] = True
+        elif kind == "r":
+            imp, ren, res_used = data
+            it = self.rows.get(name)
+            if not it or not e:
+                return
+            key = self._key_used(e["key"], res_used)
+            rec = {"type": "render", "key": key, "key_req": e["key"],
+                   "mtris": round(it["tris"] / 1e6, 4), "mb": round(it["size"] / 1e6, 2),
+                   "import": round(imp, 2), "render": round(ren, 2)}
+            if name in e["pred_r"]:
+                e["f_r"][0] += imp + ren
+                e["f_r"][1] += e["pred_r"][name]
+        else:
+            it = self.rows.get(name)
+            if not it or not e:
+                return
+            rec = {"type": "zip", "mb": round(it["size"] / 1e6, 2), "secs": round(data, 2)}
+            if name in e["pred_z"]:
+                e["f_z"][0] += data
+                e["f_z"][1] += e["pred_z"][name]
+        rec["t"] = int(time.time())
+        self.history.append(rec)
+        del self.history[:-HISTORY_MAX]
+        save_history(self.history)
+
+    @staticmethod
+    def _key_used(key, res_used):
+        """The requested key with "auto" replaced by the resolution it picked."""
+        p = key.split("/")
+        if len(p) > 1 and p[1] == "auto" and res_used:
+            p[1] = str(res_used)
+        return "/".join(p)
+
+    def _remaining(self):
+        """Seconds left in the running job: the predicted time of what is not
+        done yet, corrected by how this run compares with the prediction so
+        far, with Blender and ZIP running side by side."""
+        e = self.est
+        now = self._active_time()
+
+        def factor(f, prior):
+            return min(4.0, max(0.25, (f[0] + prior) / (f[1] + prior)))
+        fr, fz = factor(e["f_r"], 60.0), factor(e["f_z"], 20.0)
+        r_items = []
+        for n in e["render"]:
+            if n in e["r_done"]:
+                continue
+            p = e["pred_r"].get(n, 0.0) * fr
+            if e["r_cur"] and e["r_cur"][0] == n:
+                p = time_left(p, now - e["r_cur"][1], self.parts[n]["r"])
+            r_items.append((n, p))
+        z_items = []
+        for n in e["zip_order"]:
+            if n in e["z_done"] or n not in e["zip"]:
+                continue
+            p = e["pred_z"].get(n, 0.0) * fz
+            if e["z_cur"] and e["z_cur"][0] == n:
+                p = time_left(p, now - e["z_cur"][1], self.parts[n]["z"])
+            z_items.append((n, p))
+        startup = 0.0 if e["started"] else max(0.0, e["startup"] - now)
+        return simulate(r_items, z_items, startup)
+
+    # -------------------------------------------------------- start/stop
+    def start(self):
+        if self.worker:
+            return
+        folder = self.var_folder.get().strip()
+        if not os.path.isdir(folder):
+            messagebox.showerror("Folder", "Select an existing models folder.")
+            return
+        do_render, do_zip = self.var_render.get(), self.var_zip.get()
+        if not (do_render or do_zip):
+            messagebox.showinfo("Nothing to do", "Tick render, ZIP or both.")
+            return
+        plan = self._plan()
+        names, empty = plan["names"], plan["empty"]
+        render_names, png_kept = plan["render"], plan["png_kept"]
+        if not names:
+            messagebox.showinfo("Nothing to do", "Tick at least one folder.")
+            return
+        heavy = self._memory_warnings(render_names) if do_render else []
+        if heavy:
+            lines = ["%s: %s triangles, needs about %s RAM + %s VRAM" % (
+                n, fmt_tris(self.rows[n]["tris"], self.rows[n]["tris_exact"]),
+                fmt_gb(ram), fmt_gb(vram)) for n, ram, vram in heavy[:8]]
+            if len(heavy) > 8:
+                lines.append("… and %d more" % (len(heavy) - 8))
+            have = "This PC: %s RAM%s." % (
+                fmt_gb(self.ram) if self.ram else "unknown",
+                ", %s VRAM" % fmt_gb(self.vram) if self.vram else "")
+            if not messagebox.askyesno(
+                    "Big sets",
+                    "These sets may need more memory than this PC has:\n\n%s\n\n%s\n"
+                    "Blender may crash on them; the app then retries once and skips "
+                    "the set.\n\nStart anyway?" % ("\n".join(lines), have),
+                    icon="warning"):
+                return
         blender = self.var_blender.get().strip()
         if do_render and render_names and not os.path.isfile(blender):
             messagebox.showerror("Blender", "Blender is not at the given path.\n"
@@ -1327,12 +1784,20 @@ class App(tk.Tk):
                 self.set_status(n, "st_render", "— empty folder" if n in empty
                                 else "— no models")
             self.set_status(n, "st_zip", "queued" if do_zip else "")
-        # overall progress: each folder is the sum of its parts (render weighs more)
+        # time estimate and overall progress: every set weighs as much as the
+        # time it is expected to take (render and ZIP separately)
+        est = self._estimate(plan)
+        self.est = dict(est, r_done=set(), z_done=set(), r_cur=None, z_cur=None,
+                        f_r=[0.0, 0.0], f_z=[0.0, 0.0], started=False,
+                        render=job["render"], zip=job["zip"])
         self.parts = {}
         for n in names:
-            r, z = n in job["render"], n in job["zip"]
-            w_r = (0.85 if z else 1.0) if r else 0.0
-            self.parts[n] = {"w_r": w_r, "w_z": 1.0 - w_r if z else 0.0, "r": 0.0, "z": 0.0}
+            self.parts[n] = {"w_r": est["pred_r"].get(n, 0.0) if n in job["render"] else 0.0,
+                             "w_z": est["pred_z"].get(n, 0.0) if n in job["zip"] else 0.0,
+                             "r": 0.0, "z": 0.0}
+        self.log_line("Estimate: about %s%s" % (
+            fmt_time(est["total"]), "" if est["learned"] else
+            " (rough - the estimate learns from the runs on this PC)"), "head")
         self.png_kept = len(png_kept)
         self.t0 = time.time()
         self.cancel.clear()
@@ -1436,6 +1901,7 @@ class App(tk.Tk):
         sent = set()
 
         def to_zip(name):
+            self.emit("est", "rd", name, 0)
             if name in job["zip"] and name not in sent:
                 sent.add(name)
                 zip_q.put(name)
@@ -1498,11 +1964,12 @@ class App(tk.Tk):
                                          cwd=job["folder"], creationflags=flags, env=env,
                                          **self.guard.popen_kwargs())
             self.guard.adopt(self.proc)
+            t_popen = self._active_time()
             if not self.running.is_set():
                 suspend_process(self.proc, True)    # Pause pressed while it was starting
             try:
                 finished, died_on, code = self._read_blender(
-                    job, res, on_done, remaining, t_start, len(done), len(names))
+                    job, res, on_done, remaining, t_start, len(done), len(names), t_popen)
             finally:
                 # whatever happened (also an exception while reading its output),
                 # Blender must not outlive this run
@@ -1542,7 +2009,8 @@ class App(tk.Tk):
                     self.emit("status", n, "st_render", "✖ not rendered")
         self.emit("prog", "r", None, 1.0, "Blender: finished", "")
 
-    def _read_blender(self, job, res, on_done, names, t_start, offset, grand_total):
+    def _read_blender(self, job, res, on_done, names, t_start, offset, grand_total,
+                      t_popen=None):
         """Reads one Blender run. Returns (sets finished in this run, the set it
         was working on when it ended early or None, exit code)."""
         total = len(names)
@@ -1555,6 +2023,8 @@ class App(tk.Tk):
         rend = -1               # which render in the folder (0 = A, 1 = B)
         samp = 0.0
         finished = set()        # sets the script reported as done (ok or fail)
+        t_folder = t_render = None  # when the current set started / its first render
+        res_used = None             # resolution picked by "auto"
 
         def push():
             if not cur:
@@ -1587,11 +2057,18 @@ class App(tk.Tk):
                     idx = int(parts[1])
                     cur = parts[2] if len(parts) > 2 else "?"
                     imp, rend, samp = 0.0, -1, 0.0
+                    t_folder, t_render, res_used = self._active_time(), None, None
+                    if t_popen is not None:     # Blender start-up, once per run
+                        self.emit("timing", "s", None, t_folder - t_popen)
+                        t_popen = None
+                    self.emit("est", "rs", cur, t_folder)
                     self.emit("status", cur, "st_render", "rendering…")
                     self.emit("log", "── Blender [%d/%d] %s" % (offset + idx, grand_total, cur), "head")
                 elif kind == "IMPORT":
                     imp = int(parts[1]) / max(1, int(parts[2]))
                 elif kind == "RENDER":
+                    if t_render is None:
+                        t_render = self._active_time()
                     rend += 1
                     samp = 0.0
                 elif kind == "SKIP":
@@ -1615,6 +2092,10 @@ class App(tk.Tk):
                                                               "." + job["format"],
                                                               job["mode"])
                     res[0 if ok else 1] += 1
+                    if ok and t_folder is not None and t_render is not None:
+                        now = self._active_time()
+                        self.emit("timing", "r", name, (t_render - t_folder, now - t_render,
+                                                        res_used))
                     if ok and preview:
                         text = {"ok": "✔ preview A + B", "none": "✔ preview A (no picture)",
                                 "fail": "✔ preview A, ✖ B"}.get(picture.get(name), "✔ preview A")
@@ -1637,6 +2118,9 @@ class App(tk.Tk):
                 samp = max(samp, min(1.0, s))
                 push()
                 continue
+            m = AUTO_RES_RE.search(line)
+            if m:
+                res_used = m.group(1)
             if line.startswith("Fra:"):
                 continue        # Blender noise (memory, time) - keep it out of the log
             if line.strip():
@@ -1683,9 +2167,12 @@ class App(tk.Tk):
         root = job["folder"]
         total = len(job["zip"])
         k = 0
+        prev = None
         while True:
+            if prev is not None:            # the one before is finished (any outcome)
+                self.emit("est", "zd", prev, 0)
             self.emit("prog", "z", None, 0.0, "ZIP: waiting for a folder from Blender", "")
-            name = zip_q.get()
+            name = prev = zip_q.get()
             if name is None:
                 break
             self._wait_if_paused()
@@ -1709,12 +2196,15 @@ class App(tk.Tk):
                 continue
             self.emit("status", name, "st_zip", "zipping…")
             self.emit("log", "[+] zipping: %s" % name)
+            t_zip = self._active_time()
+            self.emit("est", "zs", name, t_zip)
             try:
                 done = self._zip_one(parent, name, os.path.join(parent, base), dst, label)
             except Exception as e:
                 done = False
                 self.emit("log", "    [ERROR] %s: %s" % (name, e), "err")
             if done:
+                self.emit("timing", "z", name, self._active_time() - t_zip)
                 res[0] += 1
                 self.emit("status", name, "st_zip", "✔ done")
                 self.emit("rowflag", name, "zip", True)
@@ -1802,11 +2292,14 @@ class App(tk.Tk):
         if not self.parts:
             return 0.0, 0
         frac = done = 0
+        weight = 0.0
         for p in self.parts.values():
+            w = p["w_r"] + p["w_z"]
             f = p["w_r"] * p["r"] + p["w_z"] * p["z"]
             frac += f
-            done += f >= 0.999
-        return frac / len(self.parts), done
+            weight += w
+            done += f >= 0.999 * w
+        return (frac / weight if weight else 1.0), done
 
     def _handle(self, ev):
         kind = ev[0]
@@ -1839,15 +2332,33 @@ class App(tk.Tk):
                 self.tree.set(name, col, "✔")
         elif kind == "finished":
             self._finished(*ev[1:])
+        elif kind == "est":
+            _, what, name, t = ev
+            e = self.est
+            if not e:
+                return
+            if what == "rs":
+                e["started"] = True
+                e["r_cur"] = (name, t)
+            elif what == "rd":
+                e["r_done"].add(name)
+            elif what == "zs":
+                e["z_cur"] = (name, t)
+            elif what == "zd":
+                e["z_done"].add(name)
+        elif kind == "timing":
+            self._record(ev[1], ev[2], ev[3])
+        elif kind == "vram":
+            self.vram = ev[1]
+            self._schedule_estimate()
 
     def _update_eta(self):
         if not self.worker or not self.running.is_set() or self.cancel.is_set():
             return
         el = self._active_time()
-        frac, _ = self._overall()
         txt = "Working   ·   elapsed %s" % fmt_time(el)
-        if 0.02 < frac < 1.0 and el > 5:
-            txt += "   ·   about %s left" % fmt_time(el * (1 - frac) / frac)
+        if self.est:
+            txt += "   ·   about %s left" % fmt_time(self._remaining())
         self.lbl_stage.configure(text=txt)
 
     def _finished(self, results, elapsed, cancelled, did_render, did_zip):
@@ -1890,6 +2401,10 @@ class App(tk.Tk):
         self.lbl_stage.configure(text="%s in %s" % (head, fmt_time(elapsed)))
         self.log_line("═══ %s (%s): %s ═══" % (head, fmt_time(elapsed), summary),
                       "err" if errors or cancelled else "ok")
+        if self.est and not cancelled:
+            self.log_line("Estimated at the start: %s, took: %s" % (
+                fmt_time(self.est["total"]), fmt_time(elapsed)), "head")
+        self.est = None
         self.bell()
 
 

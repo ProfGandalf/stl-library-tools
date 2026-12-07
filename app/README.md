@@ -120,7 +120,36 @@ Full Blender output is in the **Log** tab.
 ZIP); a group row shows the sum of its sets. Very large sets (several GB of STL) need a lot
 of memory in Blender - a 5.3 GB set is about 100 million triangles.
 
-**Sorting the list:** click the *Folder*, *Models* or *Size (MB)* header to sort by it, click
+**Triangles** shows how many triangles a set has - what Blender really has to load.
+Binary STL files keep the exact count in their first bytes, so only those few bytes are
+read; PLY, OBJ and small ASCII STL files are counted exactly too. Big ASCII STL, FBX, GLB
+and GLTF files are estimated from their size, shown with `~` (e.g. `~1.2 M`).
+
+**Memory warning:** from the triangle count the app works out roughly how much memory
+Blender needs for a set (Workbench about 104 bytes of RAM + 53 bytes of VRAM per triangle,
+Cycles about 95 + 126). A set that would need more than 80% of this PC's RAM, or of the
+graphics card's memory (read with `nvidia-smi`, NVIDIA only), gets a ⚠ in the Triangles
+column, and Start asks before rendering it. These numbers are only a guide - a set can
+still crash Blender without a warning.
+
+**Time estimate:** before Start the Progress line shows the ticked sets, their size, their
+triangles and how long the run should take, e.g. *Ready · 14 sets · 23 GB · 312 M
+triangles · estimated about 1 h 50 min*. Each set is counted as a fixed part (start-up,
+rendering the sheets - depends on engine, resolution, samples, A + B) plus a part that grows
+with its size (import: triangles; ZIP: MB). Rendering and zipping run side by side, and
+the estimate takes that into account. Sets that keep their images or ZIPs, and empty
+folders, count as no time.
+
+The app times every set it renders and zips and keeps the last 400 timings in
+`timings.json` next to `config.json`. From them it fits the numbers to this PC, separately
+for every engine / resolution / A+B / samples combination. Until it has timings of its own
+(the first run, or a combination never used before) it uses rough defaults and says
+*(rough - learns from your runs)*. During a run the remaining time is corrected by how
+the finished sets compared with the prediction, and the Log shows the estimate made at
+the start next to the real time at the end. With *auto* resolution the estimate learns
+from earlier *auto* runs (until then it counts as 4000 px).
+
+**Sorting the list:** click the *Folder*, *Models*, *Size (MB)* or *Triangles* header to sort by it, click
 again to reverse (▲ / ▼). Sets are sorted inside their groups; a group sorts by the totals
 of its sets. This only changes the view (and the order of *Export list…*); the processing
 order comes from **Order**.
